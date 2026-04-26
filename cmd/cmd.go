@@ -73,6 +73,7 @@ var (
 		Version: getVersionString(),
 		Usage:   "SFTPGo authentication plugin",
 		Commands: []*cli.Command{
+			diagnoseCmd,
 			{
 				Name:  "serve",
 				Usage: "Launch the SFTPGo plugin, it must be called from an SFTPGo instance",

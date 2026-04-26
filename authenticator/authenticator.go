@@ -159,134 +159,166 @@ func (m *MultiAuthenticator) addUserMapping(username string, idx int) {
 	logger.AppLogger.Debug("user mapped to server", "username", username, "server number", idx+1)
 }
 
+// joinBackendErrors returns a single error built from per-backend failures.
+// We tag each one with its backend index so a caller can see which server
+// produced which message, then errors.Join them so errors.As/Is still walks
+// every constituent error (preserving compatibility with code that keys off
+// *ldap.Error or errInvalidCredentials).
+func joinBackendErrors(errs []backendErr) error {
+	if len(errs) == 0 {
+		return nil
+	}
+	if len(errs) == 1 {
+		return errs[0].err
+	}
+	out := make([]error, 0, len(errs))
+	for _, e := range errs {
+		out = append(out, fmt.Errorf("backend #%d: %w", e.idx+1, e.err))
+	}
+	return errors.Join(out...)
+}
+
+type backendErr struct {
+	idx int
+	err error
+}
+
 func (m *MultiAuthenticator) CheckUserAndPass(username, password, ip, protocol string, userAsJSON []byte) ([]byte, error) {
-	var res []byte
-	var err error
+	var errs []backendErr
 
 	cachedIdx := m.getMappedIndex(username)
 	if cachedIdx >= 0 {
-		res, err = m.Authenticators[cachedIdx].CheckUserAndPass(username, password, ip, protocol, userAsJSON)
+		res, err := m.Authenticators[cachedIdx].CheckUserAndPass(username, password, ip, protocol, userAsJSON)
 		if err == nil {
 			return res, nil
 		}
+		errs = append(errs, backendErr{cachedIdx, err})
 	}
 
 	for idx := range m.Authenticators {
 		if idx == cachedIdx {
 			continue
 		}
-		res, err = m.Authenticators[idx].CheckUserAndPass(username, password, ip, protocol, userAsJSON)
+		res, err := m.Authenticators[idx].CheckUserAndPass(username, password, ip, protocol, userAsJSON)
 		if err == nil {
 			m.addUserMapping(username, idx)
 			return res, nil
 		}
+		errs = append(errs, backendErr{idx, err})
 	}
-	return res, err
+	return nil, joinBackendErrors(errs)
 }
 
 func (m *MultiAuthenticator) CheckUserAndTLSCert(username, tlsCert, ip, protocol string, userAsJSON []byte) ([]byte, error) {
-	var res []byte
-	var err error
+	var errs []backendErr
 
 	cachedIdx := m.getMappedIndex(username)
 	if cachedIdx >= 0 {
-		res, err = m.Authenticators[cachedIdx].CheckUserAndTLSCert(username, tlsCert, ip, protocol, userAsJSON)
+		res, err := m.Authenticators[cachedIdx].CheckUserAndTLSCert(username, tlsCert, ip, protocol, userAsJSON)
 		if err == nil {
 			return res, nil
 		}
+		errs = append(errs, backendErr{cachedIdx, err})
 	}
 
 	for idx := range m.Authenticators {
 		if idx == cachedIdx {
 			continue
 		}
-		res, err = m.Authenticators[idx].CheckUserAndTLSCert(username, tlsCert, ip, protocol, userAsJSON)
+		res, err := m.Authenticators[idx].CheckUserAndTLSCert(username, tlsCert, ip, protocol, userAsJSON)
 		if err == nil {
 			m.addUserMapping(username, idx)
 			return res, nil
 		}
+		errs = append(errs, backendErr{idx, err})
 	}
-	return res, err
+	return nil, joinBackendErrors(errs)
 }
 
 func (m *MultiAuthenticator) CheckUserAndPublicKey(username, pubKey, ip, protocol string, userAsJSON []byte) ([]byte, error) {
-	var res []byte
-	var err error
+	var errs []backendErr
 
 	cachedIdx := m.getMappedIndex(username)
 	if cachedIdx >= 0 {
-		res, err = m.Authenticators[cachedIdx].CheckUserAndPublicKey(username, pubKey, ip, protocol, userAsJSON)
+		res, err := m.Authenticators[cachedIdx].CheckUserAndPublicKey(username, pubKey, ip, protocol, userAsJSON)
 		if err == nil {
 			return res, nil
 		}
+		errs = append(errs, backendErr{cachedIdx, err})
 	}
 
 	for idx := range m.Authenticators {
 		if idx == cachedIdx {
 			continue
 		}
-		res, err = m.Authenticators[idx].CheckUserAndPublicKey(username, pubKey, ip, protocol, userAsJSON)
+		res, err := m.Authenticators[idx].CheckUserAndPublicKey(username, pubKey, ip, protocol, userAsJSON)
 		if err == nil {
 			m.addUserMapping(username, idx)
 			return res, nil
 		}
+		errs = append(errs, backendErr{idx, err})
 	}
-	return res, err
+	return nil, joinBackendErrors(errs)
 }
 
 func (m *MultiAuthenticator) CheckUserAndKeyboardInteractive(username, ip, protocol string, userAsJSON []byte) ([]byte, error) {
-	var res []byte
-	var err error
+	var errs []backendErr
 
 	cachedIdx := m.getMappedIndex(username)
 	if cachedIdx >= 0 {
-		res, err = m.Authenticators[cachedIdx].CheckUserAndKeyboardInteractive(username, ip, protocol, userAsJSON)
+		res, err := m.Authenticators[cachedIdx].CheckUserAndKeyboardInteractive(username, ip, protocol, userAsJSON)
 		if err == nil {
-			return res, err
+			return res, nil
 		}
+		errs = append(errs, backendErr{cachedIdx, err})
 	}
 
 	for idx := range m.Authenticators {
 		if idx == cachedIdx {
 			continue
 		}
-		res, err = m.Authenticators[idx].CheckUserAndKeyboardInteractive(username, ip, protocol, userAsJSON)
+		res, err := m.Authenticators[idx].CheckUserAndKeyboardInteractive(username, ip, protocol, userAsJSON)
 		if err == nil {
 			m.addUserMapping(username, idx)
 			return res, nil
 		}
+		errs = append(errs, backendErr{idx, err})
 	}
-	return res, err
+	return nil, joinBackendErrors(errs)
 }
 
 func (m *MultiAuthenticator) SendKeyboardAuthRequest(requestID, username, password, ip string, answers,
 	questions []string, step int32,
 ) (string, []string, []bool, int, int, error) {
-	var instructions string
-	var quests []string
-	var echos []bool
-	var authResult, checkPassword int
-	var err error
+	var errs []backendErr
+	var lastInstr string
+	var lastQuests []string
+	var lastEchos []bool
+	var lastAuthResult, lastCheckPassword int
 
 	cachedIdx := m.getMappedIndex(username)
 	if cachedIdx >= 0 {
-		instructions, quests, echos, authResult, checkPassword, err = m.Authenticators[cachedIdx].SendKeyboardAuthRequest(
+		instructions, quests, echos, authResult, checkPassword, err := m.Authenticators[cachedIdx].SendKeyboardAuthRequest(
 			requestID, username, password, ip, answers, questions, step)
 		if err == nil {
 			return instructions, quests, echos, authResult, checkPassword, nil
 		}
+		errs = append(errs, backendErr{cachedIdx, err})
+		lastInstr, lastQuests, lastEchos, lastAuthResult, lastCheckPassword = instructions, quests, echos, authResult, checkPassword
 	}
 
 	for idx := range m.Authenticators {
 		if idx == cachedIdx {
 			continue
 		}
-		instructions, quests, echos, authResult, checkPassword, err = m.Authenticators[idx].SendKeyboardAuthRequest(
+		instructions, quests, echos, authResult, checkPassword, err := m.Authenticators[idx].SendKeyboardAuthRequest(
 			requestID, username, password, ip, answers, questions, step)
 		if err == nil {
 			m.addUserMapping(username, idx)
 			return instructions, quests, echos, authResult, checkPassword, nil
 		}
+		errs = append(errs, backendErr{idx, err})
+		lastInstr, lastQuests, lastEchos, lastAuthResult, lastCheckPassword = instructions, quests, echos, authResult, checkPassword
 	}
-	return instructions, quests, echos, authResult, checkPassword, err
+	return lastInstr, lastQuests, lastEchos, lastAuthResult, lastCheckPassword, joinBackendErrors(errs)
 }

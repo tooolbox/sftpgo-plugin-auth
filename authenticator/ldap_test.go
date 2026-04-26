@@ -16,6 +16,7 @@ package authenticator
 
 import (
 	"encoding/json"
+	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -86,8 +87,8 @@ func TestLDAPAuthenticator(t *testing.T) {
 
 	_, err = auth.CheckUserAndPass(user1, "wrong", "", "", nil)
 	require.Error(t, err)
-	e, ok := err.(*ldap.Error)
-	require.True(t, ok)
+	var e *ldap.Error
+	require.True(t, errors.As(err, &e))
 	require.Equal(t, uint16(ldap.LDAPResultInvalidCredentials), e.ResultCode)
 	auth.SFTPGoUserRequirements = 1
 	_, err = auth.CheckUserAndPass(user1, password, "", "", []byte(`{"username":"user1"}`))
@@ -109,8 +110,7 @@ func TestLDAPAuthenticator(t *testing.T) {
 	// wrong password
 	_, err = auth.CheckUserAndPass(user1, "wrong", "", "", nil)
 	require.Error(t, err)
-	e, ok = err.(*ldap.Error)
-	require.True(t, ok)
+	require.True(t, errors.As(err, &e))
 	require.Equal(t, uint16(ldap.LDAPResultInvalidCredentials), e.ResultCode)
 	// auth ok
 	userJSON, err = auth.CheckUserAndPass(user1, password, "", "", userJSON)
@@ -147,16 +147,14 @@ func TestLDAPAuthenticator(t *testing.T) {
 	// wrong password
 	_, _, _, _, _, err = auth.SendKeyboardAuthRequest("", user1, "", "", []string{"wrong"}, nil, 2)
 	require.Error(t, err)
-	e, ok = err.(*ldap.Error)
-	require.True(t, ok)
+	require.True(t, errors.As(err, &e))
 	require.Equal(t, uint16(ldap.LDAPResultInvalidCredentials), e.ResultCode)
 	// empty password
 	_, _, _, _, _, err = auth.SendKeyboardAuthRequest("", user1, "", "", []string{""}, nil, 2)
 	require.ErrorIs(t, err, errInvalidCredentials)
 	_, _, _, _, _, err = auth.SendKeyboardAuthRequest("", user1, "", "", []string{"wrong"}, nil, 2)
 	require.Error(t, err)
-	e, ok = err.(*ldap.Error)
-	require.True(t, ok)
+	require.True(t, errors.As(err, &e))
 	require.Equal(t, uint16(ldap.LDAPResultInvalidCredentials), e.ResultCode)
 	_, _, _, res, _, err = auth.SendKeyboardAuthRequest("", user1, "", "", []string{password}, nil, 2)
 	require.NoError(t, err)
@@ -291,8 +289,8 @@ func TestStartTLS(t *testing.T) {
 	require.NoError(t, err)
 	_, err = auth.connect()
 	require.Error(t, err)
-	e, ok := err.(*ldap.Error)
-	require.True(t, ok)
+	var e *ldap.Error
+	require.True(t, errors.As(err, &e))
 	require.Equal(t, uint16(2), e.ResultCode)
 }
 
@@ -560,9 +558,12 @@ func TestMultiAuthenticators(t *testing.T) {
 	// wrong password
 	_, err = auth.CheckUserAndPass(user1, "wrong", "", "", nil)
 	require.Error(t, err)
-	e, ok := err.(*ldap.Error)
-	require.True(t, ok)
-	require.Equal(t, uint16(ldap.ErrorNetwork), e.ResultCode)
+	// Multi-auth wraps every backend's failure, so the joined error contains
+	// both the working backend's "invalid credentials" and the dead backend's
+	// network failure. Verify both are present so we know the diagnostic
+	// fidelity hasn't been lost.
+	require.True(t, hasLDAPCode(err, ldap.ErrorNetwork))
+	require.True(t, hasLDAPCode(err, ldap.LDAPResultInvalidCredentials))
 	// auth with a different user
 	userJSON, err = auth.CheckUserAndPass(user2, password, "", "", []byte(`{"username":"user2"}`))
 	require.NoError(t, err)
@@ -590,9 +591,8 @@ func TestMultiAuthenticators(t *testing.T) {
 	// wrong password
 	_, _, _, _, _, err = auth.SendKeyboardAuthRequest("", user1, "", "", []string{"wrong"}, nil, 2)
 	require.Error(t, err)
-	e, ok = err.(*ldap.Error)
-	require.True(t, ok)
-	require.Equal(t, uint16(ldap.ErrorNetwork), e.ResultCode)
+	require.True(t, hasLDAPCode(err, ldap.ErrorNetwork))
+	require.True(t, hasLDAPCode(err, ldap.LDAPResultInvalidCredentials))
 	// no group
 	_, err = auth.CheckUserAndPass("serviceuser", password, "", "", []byte(`{"username":"serviceuser"}`))
 	require.Error(t, err)

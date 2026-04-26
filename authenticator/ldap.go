@@ -207,7 +207,9 @@ func (a *LDAPAuthenticator) CheckUserAndPass(username, password, _, _ string, us
 		return nil, err
 	}
 	if err := l.Bind(entry.DN, password); err != nil {
-		return nil, err
+		wrapped := Classify(OpBindUser, ConnCtx{Username: entry.DN, BaseDN: a.BaseDN}, err)
+		logger.AppLogger.Debug("user bind failed", "user", username, "dn", entry.DN, "err", wrapped)
+		return nil, wrapped
 	}
 	result, err := a.getUser(userAsJSON, entry.Attributes)
 	if err != nil {
@@ -281,7 +283,9 @@ func (a *LDAPAuthenticator) SendKeyboardAuthRequest(requestID, username, _, _ st
 			return "", nil, nil, 0, 0, err
 		}
 		if err := l.Bind(entry.DN, password); err != nil {
-			return "", nil, nil, 0, 0, err
+			wrapped := Classify(OpBindUser, ConnCtx{Username: entry.DN, BaseDN: a.BaseDN}, err)
+			logger.AppLogger.Debug("user bind failed", "user", username, "dn", entry.DN, "err", wrapped)
+			return "", nil, nil, 0, 0, wrapped
 		}
 		if cache != nil {
 			cache.Add(username, password)
@@ -294,24 +298,46 @@ func (a *LDAPAuthenticator) SendKeyboardAuthRequest(requestID, username, _, _ st
 
 func (a *LDAPAuthenticator) searchUser(l *ldap.Conn, username string) (*ldap.Entry, error) {
 	attributes := append([]string{"dn"}, a.GroupAttributes...)
+	filter := strings.ReplaceAll(a.SearchQuery, "%username%", ldap.EscapeFilter(username))
 	searchRequest := ldap.NewSearchRequest(a.BaseDN,
 		ldap.ScopeWholeSubtree, ldap.DerefInSearching, 0, 0, false,
-		strings.ReplaceAll(a.SearchQuery, "%username%", ldap.EscapeFilter(username)),
+		filter,
 		attributes,
 		nil,
 	)
+	ctx := ConnCtx{Username: username, BaseDN: a.BaseDN, Filter: filter}
 	sr, err := l.Search(searchRequest)
 	if err != nil {
-		logger.AppLogger.Debug("search error", "user", username, "err", err)
-		return nil, err
+		wrapped := Classify(OpSearch, ctx, err)
+		logger.AppLogger.Debug("search error", "user", username, "err", wrapped)
+		return nil, wrapped
 	}
 	if len(sr.Entries) != 1 {
-		logger.AppLogger.Debug("unexpected search result", "user", username, "entries", len(sr.Entries))
-		return nil, fmt.Errorf("user %q does not exist", username)
+		logger.AppLogger.Debug("unexpected search result", "user", username, "entries", len(sr.Entries),
+			"filter", filter, "base_dn", a.BaseDN)
+		hint := "no match — verify ldap-search-query and that ldap-base-dn covers the user"
+		if len(sr.Entries) > 1 {
+			hint = fmt.Sprintf("filter matched %d entries; tighten ldap-search-query so it returns exactly one", len(sr.Entries))
+		}
+		return nil, &LDAPOpError{
+			Op:       OpSearch,
+			Username: username,
+			BaseDN:   a.BaseDN,
+			Filter:   filter,
+			Err:      fmt.Errorf("user %q does not exist", username),
+			Hint:     hint,
+		}
 	}
 	if sr.Entries[0].DN == "" {
 		logger.AppLogger.Debug("unable to find dn", "user", username)
-		return nil, errors.New("unable to find dn")
+		return nil, &LDAPOpError{
+			Op:       OpSearch,
+			Username: username,
+			BaseDN:   a.BaseDN,
+			Filter:   filter,
+			Err:      errors.New("unable to find dn"),
+			Hint:     "search returned an entry with no DN; the directory schema or ACL is unusual",
+		}
 	}
 	return sr.Entries[0], nil
 }
@@ -428,54 +454,77 @@ func (a *LDAPAuthenticator) isUserToUpdate(u *sdk.User, groups []sdk.GroupMappin
 	return false
 }
 
-func (a *LDAPAuthenticator) connect() (conn *ldap.Conn, err error) {
-	for _, url := range a.getDialURLs() {
-		conn, err = a.getLDAPConnection(url)
+func (a *LDAPAuthenticator) connect() (*ldap.Conn, error) {
+	var allErrs []error
+	urls := a.getDialURLs()
+	for _, u := range urls {
+		conn, err := a.getLDAPConnection(u)
 		if err == nil {
-			a.addActiveDialURL(url)
-		} else {
-			a.removeActiveDialURL(url, err)
+			a.addActiveDialURL(u)
+			return conn, nil
 		}
+		a.removeActiveDialURL(u, err)
+		allErrs = append(allErrs, err)
 		if !a.isRetryableError(err) {
-			return
+			// Non-retryable: surface this error directly so callers (and the
+			// LDAP-result-code-key tests) keep working when there is only one
+			// underlying cause.
+			if len(allErrs) == 1 {
+				return nil, err
+			}
+			return nil, errors.Join(allErrs...)
 		}
 	}
-	return
+	if len(allErrs) == 0 {
+		return nil, errors.New("ldap: no dial URLs configured")
+	}
+	if len(allErrs) == 1 {
+		return nil, allErrs[0]
+	}
+	return nil, errors.Join(allErrs...)
 }
 
 func (a *LDAPAuthenticator) bind(l *ldap.Conn) error {
 	if a.Password == "" {
 		if err := l.UnauthenticatedBind(a.Username); err != nil {
-			logger.AppLogger.Debug("unable to bind to the directory server in anonymous mode", "err", err)
-			return err
+			wrapped := Classify(OpBindSvc, ConnCtx{Username: a.Username, BaseDN: a.BaseDN}, err)
+			logger.AppLogger.Debug("unable to bind to the directory server in anonymous mode", "err", wrapped)
+			return wrapped
 		}
 		return nil
 	}
 	if err := l.Bind(a.Username, a.Password); err != nil {
-		logger.AppLogger.Debug("unable to bind to the directory server", "err", err)
-		return err
+		wrapped := Classify(OpBindSvc, ConnCtx{Username: a.Username, BaseDN: a.BaseDN}, err)
+		logger.AppLogger.Debug("unable to bind to the directory server", "err", wrapped)
+		return wrapped
 	}
 	return nil
 }
 
 func (a *LDAPAuthenticator) getLDAPConnection(dialURL string) (*ldap.Conn, error) {
+	ctx := ConnCtx{URL: dialURL, Username: a.Username, BaseDN: a.BaseDN, StartTLS: a.StartTLS == 1}
 	opts := []ldap.DialOpt{
 		ldap.DialWithDialer(&net.Dialer{Timeout: 15 * time.Second}),
 		ldap.DialWithTLSConfig(a.tlsConfig),
 	}
 	l, err := ldap.DialURL(dialURL, opts...)
 	if err != nil {
-		return nil, err
+		return nil, Classify(OpDial, ctx, err)
 	}
 	if a.StartTLS == 1 {
 		if err := l.StartTLS(a.tlsConfig); err != nil {
 			l.Close() //nolint:errcheck
-			return nil, err
+			return nil, Classify(OpStartTLS, ctx, err)
 		}
 	}
 	l.SetTimeout(15 * time.Second)
 	if err := a.bind(l); err != nil {
 		l.Close() //nolint:errcheck
+		// a.bind already wraps; just attach URL.
+		var opErr *LDAPOpError
+		if errors.As(err, &opErr) && opErr.URL == "" {
+			opErr.URL = dialURL
+		}
 		return nil, err
 	}
 	return l, nil
@@ -488,6 +537,12 @@ func (*LDAPAuthenticator) isRetryableError(err error) bool {
 	var ldapErr *ldap.Error
 	if errors.As(err, &ldapErr) {
 		return ldapErr.ResultCode == ldap.ErrorNetwork
+	}
+	// A classified op error at OpDial is always a transport problem worth
+	// retrying against the next URL.
+	var opErr *LDAPOpError
+	if errors.As(err, &opErr) {
+		return opErr.Op == OpDial
 	}
 	return false
 }
